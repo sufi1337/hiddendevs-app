@@ -38,6 +38,8 @@ local badStates = {
 	Enum.HumanoidStateType.Jumping
 }
 
+local TroopsByModel = setmetatable({}, { __mode = "k" })
+
 local Troop: Types.TroopClass = {} do
 	Troop.__index = Troop
 
@@ -83,6 +85,7 @@ local Troop: Types.TroopClass = {} do
 		self.isChasing = false
 		self.chase_thread = nil
 		self.conns = {}
+		self.WalkToken = 0
 
 		-- dmg and hp scale with level and the rest stays the same
 		self.Stats = {
@@ -170,22 +173,28 @@ local Troop: Types.TroopClass = {} do
 		end
 
 		if img then
-			img.Image = plrs:GetUserThumbnailAsync(
-				self.Player.UserId,
-				Enum.ThumbnailType.HeadShot,
-				Enum.ThumbnailSize.Size420x420
-			)
+			task.spawn(function()
+				local Success, Result = pcall(
+					plrs.GetUserThumbnailAsync,
+					plrs,
+					self.Player.UserId,
+					Enum.ThumbnailType.HeadShot,
+					Enum.ThumbnailSize.Size420x420
+				)
+
+				if Success then
+					img.Image = Result
+				else
+					warn(`Failed to load thumbnail for {self.Player.Name}: {Result}`)
+				end
+			end)
 		end
 	end
 
-	-- clones the model and sets it all up and also runs on every respawn
-	function Troop:SpawnModel()
-		if self.Unequipped then return end
-
+	function Troop:CreateModel()
 		self.Model = SS.Troops[self.Name].CharacterModel:Clone()
 		self.Model.PrimaryPart = self.Model:WaitForChild("Torso")
 
-		-- attributes used to tell teams apart and to give kill credit
 		self.Model:SetAttribute("Troop", true)
 		self.Model:SetAttribute("Owner", self.Player.Name)
 		self.Model:SetAttribute("LastHitUserId", 0)
@@ -194,105 +203,110 @@ local Troop: Types.TroopClass = {} do
 		self.Model:PivotTo(self.SpawnCFrame)
 		self.Model.Parent = workspace.Map.SpawnedTroops
 
-		-- swap to the root part after the pivot because torso was only for placing
 		self.Model.PrimaryPart = self.Model:WaitForChild("HumanoidRootPart")
-		local hrp = self.Model.PrimaryPart
 
-		-- align thing that makes the troop turn smooth when attacking
-		do
-			local att = Instance.new("Attachment")
-			att.Name = "FacingAttachment"
-			att.Parent = hrp
+		self.lastAttacker = nil
+		TroopsByModel[self.Model] = self
+	end
 
-			local alignOri = Instance.new("AlignOrientation")
-			alignOri.Name = "FacingAlign"
-			alignOri.Attachment0 = att
-			alignOri.RigidityEnabled = false
-			alignOri.Mode = Enum.OrientationAlignmentMode.OneAttachment
-			alignOri.Responsiveness = 25
-			alignOri.MaxTorque = math.huge
-			alignOri.Parent = hrp
+	function Troop:SetupPhysics()
+		local RootPart = self.Model.PrimaryPart
 
-			self.faceAlign = alignOri
-		end
+		local FacingAttachment = Instance.new("Attachment")
+		FacingAttachment.Name = "FacingAttachment"
+		FacingAttachment.Parent = RootPart
 
-		-- unanchor every part and set the collisions
-		for _, part in self.Model:GetDescendants() do
-			if part:IsA("BasePart") then
-				part.Anchored = false
-				part.CollisionGroup = "Players"
-				-- accessories and weapons shouldnt collide or add weight
-				if part.Parent ~= self.Model then
-					part.CanCollide = false
-					part.CanTouch = false
-					part.Massless = true
-				end
-				part:SetNetworkOwner(nil) -- server keeps the physics so players cant mess with it
+		local FacingAlign = Instance.new("AlignOrientation")
+		FacingAlign.Name = "FacingAlign"
+		FacingAlign.Attachment0 = FacingAttachment
+		FacingAlign.RigidityEnabled = false
+		FacingAlign.Mode = Enum.OrientationAlignmentMode.OneAttachment
+		FacingAlign.Responsiveness = 25
+		FacingAlign.MaxTorque = math.huge
+		FacingAlign.Parent = RootPart
+
+		self.faceAlign = FacingAlign
+
+		for Index, Part in self.Model:GetDescendants() do
+			if not Part:IsA("BasePart") then continue end
+
+			Part.Anchored = false
+			Part.CollisionGroup = "Players"
+			if Part.Parent ~= self.Model then
+				Part.CanCollide = false
+				Part.CanTouch = false
+				Part.Massless = true
 			end
+			Part:SetNetworkOwner(nil)
 		end
+	end
 
-		-- tell the flag zone to count this troop
-		flagHandler.Zone:trackItem(self.Model)
-
+	function Troop:SetupHumanoid()
 		self.Humanoid = self.Model:FindFirstChildOfClass("Humanoid")
 		self.animator = self.Humanoid:FindFirstChildOfClass("Animator") or Instance.new("Animator", self.Humanoid)
 		self.Humanoid.BreakJointsOnDeath = false
 		self.Humanoid.RequiresNeck = false
-		for _, st in badStates do
-			self.Humanoid:SetStateEnabled(st, false)
+		for Index, State in badStates do
+			self.Humanoid:SetStateEnabled(State, false)
 		end
 
-		-- apply the speed and health from the stats
 		self.Humanoid.WalkSpeed = self.Stats.WalkSpeed
 		self.Humanoid.MaxHealth = self.Stats.Health
 		self.Humanoid.Health = self.Stats.Health
 		self.Humanoid.AutoRotate = true
+	end
+
+	function Troop:ConnectEvents()
+		local OldHealth = self.Humanoid.Health
+		local HealthConnection
+		HealthConnection = self.Humanoid.HealthChanged:Connect(function(Health)
+			if not self.Alive then
+				HealthConnection:Disconnect()
+				return
+			end
+
+			if Health < OldHealth then
+				self:flashDmg()
+
+				local Attacker = self.lastAttacker
+				if Attacker and Attacker.Parent and Attacker.PrimaryPart and self.State ~= "Attack" then
+					local Distance = (Attacker.PrimaryPart.Position - self.Model.PrimaryPart.Position).Magnitude
+					if Distance > self.Stats.Range then
+						self:ChaseEnemy(Attacker)
+					end
+				end
+			end
+			OldHealth = Health
+		end)
+
+		table.insert(self.conns, HealthConnection)
+
+		local DeathConnection
+		DeathConnection = self.Humanoid.Died:Connect(function()
+			DeathConnection:Disconnect()
+			self:give_kill()
+			self:OnDeath()
+		end)
+
+		table.insert(self.conns, DeathConnection)
+	end
+
+	function Troop:SpawnModel()
+		if self.Unequipped then return end
+
+		self:CreateModel()
+		self:SetupPhysics()
+		flagHandler.Zone:trackItem(self.Model)
+		self:SetupHumanoid()
 
 		self:load_anims()
 		self:playIdle()
 		self:makeOverhead()
 
-		-- save the old hp to know if the change was dmg or a heal
-		local oldHp = self.Humanoid.Health
-		local hpConn
-		hpConn = self.Humanoid.HealthChanged:Connect(function(hp)
-			if not self.Alive then
-				hpConn:Disconnect()
-				return
-			end
-
-			if hp < oldHp then
-				self:flashDmg()
-
-				-- chase the attacker if its too far away to hit back
-				if self.lastAttacker
-					and self.lastAttacker.PrimaryPart
-					and self.State ~= "Attack"
-				then
-					local d = (self.lastAttacker.PrimaryPart.Position - self.Model.PrimaryPart.Position).Magnitude
-					if d > self.Stats.Range then
-						self:ChaseEnemy(self.lastAttacker)
-					end
-				end
-			end
-			oldHp = hp
-		end)
-
-		table.insert(self.conns, hpConn)
-
+		self:ConnectEvents()
 		self.Alive = true
 		self.State = "GoFlag"
 
-		local died_conn
-		died_conn = self.Humanoid.Died:Connect(function()
-			died_conn:Disconnect()
-			self:give_kill() -- has to run before OnDeath cuz it still needs the model
-			self:OnDeath()
-		end)
-
-		table.insert(self.conns, died_conn)
-
-		-- everything is ready so start running to the flag
 		self:goToFlag()
 	end
 
@@ -323,14 +337,16 @@ local Troop: Types.TroopClass = {} do
 		self.State = "Chase"
 
 		self.chase_thread = task.spawn(function()
-			while self.Alive and enemy and enemy.PrimaryPart and self.State == "Chase" and not self.Destroyed do
+			while self.Alive and enemy and enemy.Parent and enemy.PrimaryPart and self.State == "Chase" and not self.Destroyed do
 				local d = (enemy.PrimaryPart.Position - self.Model.PrimaryPart.Position).Magnitude
 
 				-- enemy is close enough so stop chasing and attack
 				if d <= self.Stats.Range then
 					self.isChasing = false
-					self.State = "Attack"
 					self:StartAttack(enemy, enemy:FindFirstChildOfClass("Humanoid"))
+					if self.State == "Chase" then
+						self.State = "GoFlag"
+					end
 					return
 				end
 
@@ -349,6 +365,7 @@ local Troop: Types.TroopClass = {} do
 	-- cancels the current walk and stops the troop on the spot
 	function Troop:stop_path()
 		self.moving = false
+		self.WalkToken += 1
 		if not self.Humanoid then return end
 		if not self.Model or not self.Model.PrimaryPart then return end
 
@@ -393,13 +410,6 @@ local Troop: Types.TroopClass = {} do
 		self.is_attacking = true
 		self.State = "Attack"
 
-		-- clear the last attacker once the enemy is dead
-		local deadConn
-		deadConn = enemyHum.Died:Connect(function()
-			self.lastAttacker = nil
-			if deadConn then deadConn:Disconnect() end
-		end)
-
 		self:holdPos()
 
 		-- stop the walk and idle anims or the attack one blends weird
@@ -411,7 +421,6 @@ local Troop: Types.TroopClass = {} do
 			if self.faceAlign then
 				self.faceAlign.Enabled = true
 			end
-			self.lastAttacker = enemy
 			-- main attack loop and every run is one hit
 			while self.Alive and enemyHum.Health > 0 do
 				if not self.Model or not self.Model.PrimaryPart then break end
@@ -434,6 +443,11 @@ local Troop: Types.TroopClass = {} do
 					troop_fx:Shot(self.Name, self.Model, enemy)
 				else
 					troop_fx:Swing(self.Name, self.Model)
+				end
+
+				local Victim = TroopsByModel[enemy]
+				if Victim then
+					Victim.lastAttacker = self.Model
 				end
 
 				-- save who hit last so the kill goes to the right player
@@ -487,6 +501,7 @@ local Troop: Types.TroopClass = {} do
 
 	-- walks in a straight line without pathfinding because its cheaper
 	function Troop:walkStraight(goal: Vector3): string
+		local Token = self.WalkToken
 		local hrp = self.Model.PrimaryPart
 		local t0 = os.clock()
 		local lastCheck = os.clock()
@@ -495,7 +510,7 @@ local Troop: Types.TroopClass = {} do
 		self.Humanoid:MoveTo(goal)
 
 		while true do
-			if not self:canWalk() then return "Interrupted" end
+			if Token ~= self.WalkToken or not self:canWalk() then return "Interrupted" end
 
 			-- only check the flat distance and ignore the height
 			local diff = goal - hrp.Position
@@ -525,6 +540,7 @@ local Troop: Types.TroopClass = {} do
 
 	-- backup with real pathfinding for when the straight walk gets stuck
 	function Troop:walk_path(goal: Vector3)
+		local Token = self.WalkToken
 		local hrp = self.Model.PrimaryPart
 		local path = pathService:CreatePath({AgentRadius = 2, AgentHeight = 5, AgentCanJump = false})
 		-- pcall because computing the path can error sometimes
@@ -534,12 +550,12 @@ local Troop: Types.TroopClass = {} do
 		if not ok or path.Status ~= Enum.PathStatus.Success then return end
 
 		for _, wp in path:GetWaypoints() do
-			if not self:canWalk() then return end
+			if Token ~= self.WalkToken or not self:canWalk() then return end
 
 			self.Humanoid:MoveTo(wp.Position)
 			local t0 = os.clock()
 
-			while self:canWalk() do
+			while Token == self.WalkToken and self:canWalk() do
 				local diff = wp.Position - hrp.Position
 				if Vector3.new(diff.X, 0, diff.Z).Magnitude <= wpRadius then break end
 				if os.clock() - t0 > wp_timeout then break end -- took too long so skip to the next waypoint
@@ -558,10 +574,12 @@ local Troop: Types.TroopClass = {} do
 		self.moving = true
 		self:playWalk()
 
+		local Token = self.WalkToken
 		local res = self:walkStraight(goal)
-		if res == "Stuck" and self:canWalk() then
+		if res == "Stuck" and Token == self.WalkToken and self:canWalk() then
 			self:walk_path(goal)
 		end
+		if Token ~= self.WalkToken then return end
 
 		self.moving = false
 		if self.State ~= "Attack" then
